@@ -15,8 +15,9 @@ fn main() -> eframe::Result<()> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let option = args.first().and_then(|arg| arg.to_str());
     let hook = match option {
-        Some("--install") => Some(shell::set_enabled(true)),
+        Some("--install" | "--enable-menu") => Some(shell::set_enabled(true)),
         Some("--register-integrations") => Some(shell::configure()),
+        Some("--disable-menu") => Some(shell::set_enabled(false)),
         Some("--uninstall") => Some(shell::cleanup()),
         Some("--scan-worker") => {
             match args.get(1) {

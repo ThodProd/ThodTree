@@ -2,12 +2,16 @@
   "schemaVersion": 1,
   "hubApi": 1,
   "id": "thodtree",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "platform": "win-x64",
   "mode": "standalone",
   "primaryLanguage": "Rust",
   "launch": { "executable": "app/ThodTree.exe", "arguments": [] },
   "permissions": [],
   "integration": { "executable": "app/ThodTree.exe", "arguments": ["--register-integrations"] },
+  "menu": {
+    "enable": { "executable": "app/ThodTree.exe", "arguments": ["--enable-menu"] },
+    "disable": { "executable": "app/ThodTree.exe", "arguments": ["--disable-menu"] }
+  },
   "cleanup": { "executable": "app/ThodTree.exe", "arguments": ["--uninstall"] }
 }
