@@ -24,6 +24,7 @@ try {
     Copy-Item -LiteralPath $manifestPath -Destination $stage
     $exe = Join-Path $metadata.target_directory "$Target/release/thodtree.exe"
     Copy-Item -LiteralPath $exe -Destination (Join-Path $stage $manifest.launch.executable)
+    Copy-Item -LiteralPath (Join-Path $root 'assets/fonts/Inter-LICENSE.txt') -Destination (Join-Path $stage 'app')
     & (Join-Path $hub 'scripts/package-module.ps1') -PackageDirectory $stage `
         -Repository ThodProd/ThodTree -OutputDirectory $output -Notes $Notes
 } finally {

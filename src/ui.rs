@@ -1,387 +1,430 @@
-use super::{fmt_num, fmt_size, shell, Action, App};
-use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Button, Color32, Context, FontId, Key, Layout, Painter, Pos2,
-    Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
-};
-use std::path::PathBuf;
+mod icons;
+mod preferences;
+mod state;
+mod theme;
+mod tree;
 
-const ROW_H: f32 = 26.0;
+use crate::{scan::Node, settings, shell, worker};
+use eframe::egui::{
+    self, vec2, Align, Align2, Button, Color32, Context, Key, Layout, RichText, Sense, TextEdit, Ui,
+};
+use icons::{button, draw, Icon};
+use state::{fmt_num, fmt_size};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Instant;
+use theme::weight;
+
 const RED: Color32 = Color32::from_rgb(193, 67, 78);
 
+// ───────────────────────── сообщения из фоновых потоков ─────────────────────────
+
+enum Msg {
+    Deleted {
+        path: PathBuf,
+        res: Result<(), String>,
+    },
+}
+
+struct Scanning {
+    job: worker::Job,
+    target: PathBuf,
+    is_root: bool,
+}
+
+struct PendingDelete {
+    path: PathBuf,
+    is_dir: bool,
+    size: u64,
+    files: u64,
+    permanent: bool,
+}
+
+// ───────────────────────── плоская строка таблицы ─────────────────────────
+
+struct Row {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    files: u64,
+    is_dir: bool,
+    depth: usize,
+    frac: f32, // доля от родителя
+    open: bool,
+    expandable: bool,
+    hit: bool, // совпадение с поиском
+}
+
+enum Action {
+    Toggle(PathBuf),
+    Select(PathBuf),
+    Delete(PathBuf, bool),
+    OpenLoc(PathBuf),
+    Open(PathBuf),
+    Rescan(PathBuf),
+    Copy(PathBuf),
+}
+
+// ───────────────────────── приложение ─────────────────────────
+
+pub(super) struct App {
+    root: Option<Node>,
+    root_path: PathBuf,
+    path_input: String,
+    expanded: HashSet<PathBuf>,
+    rows: Vec<Row>,
+    dirty: bool,
+    selected: Option<PathBuf>,
+
+    search: String,
+    search_seen: String,
+    search_changed: Instant,
+    search_pending: bool,
+    preferences: settings::Preferences,
+    settings_open: bool,
+    focus_search: bool,
+
+    scanning: Option<Scanning>,
+    scan_secs: f32,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+
+    pending_delete: Option<PendingDelete>,
+    deleting: bool,
+    status: String,
+    registered: bool,
+    drives: Vec<String>,
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.update_state(ctx);
+        self.top_panel(ctx);
+        self.bottom_panel(ctx);
+        self.central(ctx);
+        self.delete_dialog(ctx);
+    }
+}
+
 impl App {
-    pub(super) fn top_panel(&mut self, ctx: &Context) {
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            if self.pending_delete.is_some() {
-                ui.disable();
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let busy = self.busy();
-                let choose = Button::new("Выбрать папку").fill(ui.visuals().selection.bg_fill);
-                if ui.add_enabled(!busy, choose).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        self.path_input = p.display().to_string();
-                        self.start_scan(p, true);
-                    }
+    fn top_panel(&mut self, ctx: &Context) {
+        egui::TopBottomPanel::top("toolbar")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(ctx.style().visuals.window_fill)
+                    .inner_margin(egui::Margin::symmetric(24.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                if self.pending_delete.is_some() {
+                    ui.disable();
                 }
-                let w = (ui.available_width() - 126.0).max(120.0);
-                let r = ui.add(
-                    TextEdit::singleline(&mut self.path_input)
-                        .desired_width(w)
-                        .hint_text("Путь к папке или диску"),
-                );
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if (ui.add_enabled(!busy, Button::new("Сканировать")).clicked() || enter) && !busy
-                {
-                    let p = PathBuf::from(self.path_input.trim().trim_matches('"'));
-                    self.start_scan(p, true);
+                if self.settings_open {
+                    ui.horizontal(|ui| {
+                        if button(ui, Icon::Back, "Назад к дереву · Esc", true, false).clicked()
+                        {
+                            self.settings_open = false;
+                        }
+                        ui.label(weight("ThodTree", 15.0));
+                    });
+                    return;
                 }
+                self.path_bar(ui);
             });
-            ui.horizontal(|ui| {
-                let r = ui.add(
-                    TextEdit::singleline(&mut self.search)
-                        .desired_width(226.0)
-                        .hint_text("Имя файла или папки · Ctrl+F"),
-                );
-                if self.scanning.is_none()
-                    && ui
-                        .add_enabled(
-                            !self.busy() && self.root.is_some(),
-                            Button::new("Обновить (F5)"),
-                        )
-                        .clicked()
+    }
+
+    fn path_bar(&mut self, ui: &mut Ui) {
+        let busy = self.busy();
+        let direct = self.drives.len().min(2);
+        let overflow = self.drives.len() > direct;
+        let button_count = 3 + direct + usize::from(overflow);
+        ui.horizontal(|ui| {
+            let path_width = ui.available_width()
+                - (button_count as f32 * 36.0 + direct as f32 * 8.0)
+                - (button_count as f32 * ui.spacing().item_spacing.x);
+            if button(ui, Icon::Folder, "Выбрать папку", !busy, false).clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.path_input = path.display().to_string();
+                    self.start_scan(path, true);
+                }
+            }
+            let edit = ui.add_enabled(
+                !busy,
+                TextEdit::singleline(&mut self.path_input)
+                    .margin(egui::Margin::symmetric(10.0, 8.0))
+                    .desired_width((path_width - 20.0).max(100.0))
+                    .min_size(vec2(0.0, 36.0))
+                    .hint_text("Введите путь к папке"),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let valid = !self.path_input.trim().is_empty();
+            if button(
+                ui,
+                Icon::Go,
+                "Сканировать путь · Enter",
+                !busy && valid,
+                true,
+            )
+            .clicked()
+                || (enter && !busy && valid)
+            {
+                let value = self.path_input.trim().trim_matches('"');
+                let path = self
+                    .drives
+                    .iter()
+                    .find(|drive| drive_label(drive).eq_ignore_ascii_case(value))
+                    .map_or_else(|| PathBuf::from(value), PathBuf::from);
+                self.start_scan(path, true);
+            }
+
+            let mut target = None;
+            for drive in self.drives.iter().take(direct) {
+                let chip = Button::new(drive_label(drive))
+                    .min_size(vec2(44.0, 36.0))
+                    .selected(self.root_path.as_path() == std::path::Path::new(drive));
+                if ui
+                    .add_enabled(!busy, chip)
+                    .on_hover_text(format!("Сканировать {drive}"))
+                    .clicked()
                 {
-                    let p = self.root_path.clone();
-                    self.start_scan(p, true);
+                    target = Some(drive.clone());
                 }
-                if self.scanning.is_some() && ui.button("Отменить").clicked() {
-                    self.scanning = None;
-                    self.status = "Сканирование отменено".into();
+            }
+            if overflow {
+                let more = button(ui, Icon::Drive, "Другие диски", !busy, false);
+                let popup = ui.make_persistent_id("other-drives");
+                if more.clicked() {
+                    ui.memory_mut(|memory| memory.toggle_popup(popup));
                 }
-                if self.focus_search {
-                    r.request_focus();
-                    self.focus_search = false;
-                }
-                if !self.search.is_empty() && ui.button("Сбросить").clicked() {
-                    self.search.clear();
-                }
-                if ui.checkbox(&mut self.only_dirs, "Только папки").changed() {
-                    self.dirty = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.menu_button("Меню проводника", |ui| {
-                        if self.registered {
-                            ui.label("Пункт «Просмотреть дерево весов» добавлен");
-                            if ui.button("Убрать из контекстного меню").clicked()
+                egui::popup_below_widget(
+                    ui,
+                    popup,
+                    &more,
+                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                    |ui| {
+                        ui.set_min_width(112.0);
+                        for drive in self.drives.iter().skip(direct) {
+                            if ui
+                                .selectable_label(
+                                    self.root_path.as_path() == std::path::Path::new(drive),
+                                    drive_label(drive),
+                                )
+                                .clicked()
                             {
-                                match shell::set_enabled(false) {
-                                    Ok(()) => self.registered = false,
-                                    Err(e) => self.status = format!("Реестр: {e}"),
-                                }
-                                ui.close_menu();
-                            }
-                        } else {
-                            ui.label("Пункт в контекстном меню не добавлен");
-                            if ui.button("Добавить в контекстное меню").clicked()
-                            {
-                                match shell::set_enabled(true) {
-                                    Ok(()) => self.registered = true,
-                                    Err(e) => self.status = format!("Реестр: {e}"),
-                                }
-                                ui.close_menu();
+                                target = Some(drive.clone());
+                                ui.memory_mut(|memory| memory.close_popup());
                             }
                         }
-                        ui.small(
-                            "Windows 11: пункт находится в «Показать дополнительные параметры»",
-                        );
-                    });
-                });
-            });
-            if let Some(s) = &self.scanning {
-                let (counts, elapsed) = s.job.progress();
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!(
-                        "Сканирование… файлов: {} · папок: {} · {} · {:.1} с",
-                        fmt_num(counts.files),
-                        fmt_num(counts.dirs),
-                        fmt_size(counts.bytes),
-                        elapsed.as_secs_f32()
-                    ));
-                });
+                    },
+                );
             }
-            ui.add_space(4.0);
+            if let Some(drive) = target {
+                self.path_input.clone_from(&drive);
+                self.start_scan(PathBuf::from(drive), true);
+            }
+            if button(ui, Icon::Settings, "Настройки", true, false).clicked() {
+                self.registered = shell::is_registered();
+                self.settings_open = true;
+            }
         });
     }
 
-    pub(super) fn bottom_panel(&mut self, ctx: &Context) {
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(root) = &self.root {
-                    ui.label(format!(
-                        "Всего: {} · файлов: {} · скан: {:.1} с",
-                        fmt_size(root.size),
-                        fmt_num(root.files),
-                        self.scan_secs
-                    ));
-                    ui.separator();
-                }
-                if !self.status.is_empty() {
-                    ui.colored_label(
-                        if self.status.starts_with("Ошибка") {
+    fn bottom_panel(&mut self, ctx: &Context) {
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(ctx.style().visuals.window_fill)
+                    .inner_margin(egui::Margin::symmetric(24.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(20.0);
+                    if let Some(scan) = &self.scanning {
+                        let (counts, elapsed) = scan.job.progress();
+                        ui.spinner();
+                        ui.label(format!(
+                            "Сканирование · Файлов {} · папок {} · {} · {:.1} с",
+                            fmt_num(counts.files),
+                            fmt_num(counts.dirs),
+                            fmt_size(counts.bytes),
+                            elapsed.as_secs_f32()
+                        ));
+                    } else if self.deleting {
+                        ui.spinner();
+                        ui.label("Удаление…");
+                    } else if !self.status.is_empty() {
+                        let color = if self.status.starts_with("Ошибка") {
                             RED
                         } else {
                             ui.visuals().text_color()
-                        },
-                        &self.status,
-                    );
-                } else if let Some(sel) = &self.selected {
-                    ui.label(sel.display().to_string());
-                }
-                if self.deleting {
-                    ui.spinner();
-                    ui.label("Удаление…");
-                }
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(&self.status).color(color)).truncate(),
+                        )
+                        .on_hover_text(&self.status);
+                    } else if let Some(selected) = &self.selected {
+                        let path = selected.display().to_string();
+                        ui.add(egui::Label::new(RichText::new(&path).weak().size(12.0)).truncate())
+                            .on_hover_text(path);
+                    } else if self.root.is_some() {
+                        ui.label(
+                            RichText::new(format!("Сканирование заняло {:.1} с", self.scan_secs))
+                                .weak()
+                                .size(12.0),
+                        );
+                    }
+                });
             });
-        });
     }
 
-    pub(super) fn central(&mut self, ctx: &Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.pending_delete.is_some() {
-                ui.disable();
-            }
-            if self.root.is_none() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(90.0);
-                    ui.label("Выберите папку или диск — или перетащите папку в окно.");
-                    ui.add_space(14.0);
-                    if !self.busy() {
-                        let drives = self.drives.clone();
-                        ui.horizontal_wrapped(|ui| {
-                            for d in drives {
-                                if ui.button(&d).clicked() {
-                                    self.path_input = d.clone();
-                                    self.start_scan(PathBuf::from(d), true);
+    fn central(&mut self, ctx: &Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(24.0))
+            .show(ctx, |ui| {
+                if self.pending_delete.is_some() {
+                    ui.disable();
+                }
+                if self.settings_open {
+                    self.settings_page(ui);
+                    return;
+                }
+                self.tree_header(ui);
+                ui.add_space(16.0);
+                match (&self.root, self.rows.is_empty()) {
+                    (None, _) => self.empty(ui),
+                    (Some(_), true) => {
+                        ui.label("Совпадений нет");
+                    }
+                    (Some(_), false) => self.table(ui, ctx),
+                }
+            });
+    }
+
+    fn tree_header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(weight("Размеры папок", 26.0));
+                if let Some(root) = &self.root {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  Файлов {}",
+                            fmt_size(root.size),
+                            fmt_num(root.files)
+                        ))
+                        .weak(),
+                    );
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.scanning.is_some() {
+                    if button(ui, Icon::Stop, "Отменить сканирование", true, false).clicked()
+                    {
+                        self.scanning = None;
+                        self.status = "Сканирование отменено".into();
+                    }
+                } else if button(
+                    ui,
+                    Icon::Refresh,
+                    "Пересканировать · F5",
+                    !self.busy() && self.root.is_some(),
+                    false,
+                )
+                .clicked()
+                {
+                    self.start_scan(self.root_path.clone(), true);
+                }
+                let search_width = ui.available_width().min(280.0);
+                ui.allocate_ui_with_layout(
+                    vec2(search_width, 36.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let frame = egui::Frame::none()
+                            .fill(ui.visuals().extreme_bg_color)
+                            .stroke(ui.visuals().widgets.inactive.bg_stroke)
+                            .rounding(8.0)
+                            .inner_margin(egui::Margin::symmetric(8.0, 0.0));
+                        frame.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(20.0, 34.0), Sense::hover());
+                            draw(
+                                ui.painter(),
+                                Icon::Search,
+                                rect.center(),
+                                ui.visuals().weak_text_color(),
+                            );
+                            let has_query = !self.search.is_empty();
+                            let edit = ui.add(
+                                TextEdit::singleline(&mut self.search)
+                                    .frame(false)
+                                    .desired_width(
+                                        (search_width - 48.0 - if has_query { 24.0 } else { 0.0 })
+                                            .max(40.0),
+                                    )
+                                    .hint_text("Поиск по имени"),
+                            );
+                            if self.focus_search {
+                                edit.request_focus();
+                                self.focus_search = false;
+                            }
+                            if edit.has_focus() {
+                                ui.painter().rect_stroke(
+                                    ui.max_rect().expand2(vec2(8.0, 0.0)),
+                                    8.0,
+                                    ui.visuals().selection.stroke,
+                                );
+                            }
+                            if has_query {
+                                let clear =
+                                    ui.add(Button::new("").frame(false).min_size(vec2(20.0, 26.0)));
+                                clear.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        "Очистить поиск",
+                                    )
+                                });
+                                draw(
+                                    ui.painter(),
+                                    Icon::Close,
+                                    clear.rect.center(),
+                                    ui.style().interact(&clear).fg_stroke.color,
+                                );
+                                if clear.on_hover_text("Очистить поиск").clicked() {
+                                    self.search.clear();
+                                    edit.request_focus();
                                 }
                             }
                         });
-                    }
-                });
-                return;
-            }
-            if self.rows.is_empty() {
-                ui.label("Ничего не найдено");
-                return;
-            }
-            self.table(ui, ctx);
+                    },
+                );
+            });
         });
     }
 
-    fn table(&mut self, ui: &mut Ui, ctx: &Context) {
-        let selected = self.selected.clone();
-        let busy = self.busy();
-        let searching = !self.search.trim().is_empty();
-        let mut act: Option<Action> = None;
-        ui.spacing_mut().item_spacing.y = 0.0;
-
-        // заголовок
-        let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-        let c = cols(hr);
-        let wc = ui.visuals().weak_text_color();
-        let f = FontId::proportional(12.0);
-        let cy = hr.center().y;
-        ui.painter().text(
-            pos2(hr.left() + 30.0, cy),
-            Align2::LEFT_CENTER,
-            "Имя",
-            f.clone(),
-            wc,
-        );
-        ui.painter().text(
-            pos2(c.files.right(), cy),
-            Align2::RIGHT_CENTER,
-            "Файлов",
-            f.clone(),
-            wc,
-        );
-        ui.painter().text(
-            pos2(c.bar.left(), cy),
-            Align2::LEFT_CENTER,
-            "Доля от родителя",
-            f.clone(),
-            wc,
-        );
-        ui.painter().text(
-            pos2(c.size.right(), cy),
-            Align2::RIGHT_CENTER,
-            "Размер",
-            f,
-            wc,
-        );
-        ui.separator();
-
-        let rows = &self.rows;
-        let root_path = &self.root_path;
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW_H, rows.len(), |ui, range| {
-                for i in range {
-                    let row = &rows[i];
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-                    let is_sel = selected.as_ref() == Some(&row.path);
-                    let p = ui.painter();
-                    if is_sel {
-                        p.rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
-                    } else if resp.hovered() {
-                        p.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
-                    }
-                    let c = cols(rect);
-                    let cy = rect.center().y;
-                    let x =
-                        (rect.left() + 8.0 + row.depth as f32 * 16.0).min(c.name.right() - 72.0);
-
-                    if row.expandable {
-                        arrow(
-                            p,
-                            pos2(x + 5.0, cy),
-                            row.open,
-                            ui.visuals().weak_text_color(),
-                        );
-                    }
-                    icon(p, pos2(x + 20.0, cy), row.is_dir);
-                    let name_clip = Rect::from_min_max(
-                        pos2(x + 32.0, rect.top()),
-                        pos2(c.name.right(), rect.bottom()),
-                    );
-                    let name_col = if row.hit {
-                        ui.visuals().hyperlink_color
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    p.with_clip_rect(name_clip).text(
-                        pos2(x + 32.0, cy),
-                        Align2::LEFT_CENTER,
-                        &row.name,
-                        FontId::proportional(13.5),
-                        name_col,
-                    );
-
-                    let small = FontId::proportional(12.5);
-                    p.text(
-                        pos2(c.files.right(), cy),
-                        Align2::RIGHT_CENTER,
-                        fmt_num(row.files),
-                        small.clone(),
-                        ui.visuals().weak_text_color(),
-                    );
-                    p.text(
-                        pos2(c.size.right(), cy),
-                        Align2::RIGHT_CENTER,
-                        fmt_size(row.size),
-                        small,
-                        ui.visuals().text_color(),
-                    );
-
-                    // полоска доли
-                    let br = Rect::from_min_max(
-                        pos2(c.bar.left(), cy - 6.0),
-                        pos2(c.bar.right(), cy + 6.0),
-                    );
-                    p.rect_filled(br, 2.0, Color32::from_gray(48));
-                    if row.size > 0 {
-                        let w = (br.width() * row.frac).max(2.0);
-                        p.rect_filled(
-                            Rect::from_min_size(br.left_top(), vec2(w, br.height())),
-                            2.0,
-                            heat(row.frac),
-                        );
-                    }
-                    p.text(
-                        br.center(),
-                        Align2::CENTER_CENTER,
-                        format!("{:.1}%", row.frac * 100.0),
-                        FontId::proportional(10.0),
-                        Color32::WHITE,
-                    );
-
-                    // клики
-                    if resp.clicked() {
-                        let on_arrow = resp
-                            .interact_pointer_pos()
-                            .map_or(false, |pp| pp.x < x + 16.0);
-                        act = Some(if row.expandable && !searching && on_arrow {
-                            Action::Toggle(row.path.clone())
-                        } else {
-                            Action::Select(row.path.clone())
-                        });
-                    }
-                    if resp.double_clicked() && row.expandable && !searching {
-                        act = Some(Action::Toggle(row.path.clone()));
-                    }
-                    if resp.secondary_clicked() {
-                        act = Some(Action::Select(row.path.clone()));
-                    }
-                    resp.context_menu(|ui| {
-                        let is_root = &row.path == root_path;
-                        if ui.button("Открыть расположение").clicked() {
-                            act = Some(Action::OpenLoc(row.path.clone()));
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(if row.is_dir {
-                                "Открыть папку"
-                            } else {
-                                "Открыть файл"
-                            })
-                            .clicked()
-                        {
-                            act = Some(Action::Open(row.path.clone()));
-                            ui.close_menu();
-                        }
-                        if row.is_dir
-                            && ui
-                                .add_enabled(!busy, Button::new("Пересканировать"))
-                                .clicked()
-                        {
-                            act = Some(Action::Rescan(row.path.clone()));
-                            ui.close_menu();
-                        }
-                        if row.expandable
-                            && !searching
-                            && ui
-                                .button(if row.open {
-                                    "Свернуть"
-                                } else {
-                                    "Развернуть"
-                                })
-                                .clicked()
-                        {
-                            act = Some(Action::Toggle(row.path.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Копировать путь").clicked() {
-                            act = Some(Action::Copy(row.path.clone()));
-                            ui.close_menu();
-                        }
-                        if !is_root {
-                            ui.separator();
-                            if ui.add_enabled(!busy, Button::new("Удалить…")).clicked() {
-                                act = Some(Action::Delete(row.path.clone(), false));
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                }
-            });
-
-        if let Some(a) = act {
-            self.apply(a, ctx);
-        }
+    fn empty(&self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.25).min(140.0));
+            let (badge, _) = ui.allocate_exact_size(vec2(54.0, 54.0), Sense::hover());
+            ui.painter()
+                .rect_filled(badge, 14.0, ui.visuals().selection.bg_fill);
+            draw(
+                ui.painter(),
+                Icon::Folder,
+                badge.center(),
+                ui.visuals().hyperlink_color,
+            );
+            ui.add_space(12.0);
+            if self.scanning.is_some() {
+                ui.label(weight("Сканирование папки", 18.0));
+            } else {
+                ui.label(weight("Выберите папку или диск", 18.0));
+                ui.label(RichText::new("Можно перетащить папку в окно").weak());
+            }
+        });
     }
 
-    pub(super) fn delete_dialog(&mut self, ctx: &Context) {
+    fn delete_dialog(&mut self, ctx: &Context) {
         let (mut confirm, mut cancel) = (false, false);
         let mut open = true;
         if let Some(pd) = &mut self.pending_delete {
@@ -443,115 +486,6 @@ impl App {
     }
 }
 
-pub(super) fn visuals(dark: bool) -> egui::Visuals {
-    let rgb = Color32::from_rgb;
-    let (mut style, panel, surface, text, line, accent, selection) = if dark {
-        (
-            egui::Visuals::dark(),
-            rgb(28, 29, 32),
-            rgb(37, 38, 42),
-            rgb(236, 237, 240),
-            rgb(48, 49, 54),
-            rgb(129, 170, 255),
-            rgb(41, 56, 79),
-        )
-    } else {
-        (
-            egui::Visuals::light(),
-            Color32::WHITE,
-            rgb(247, 248, 250),
-            rgb(36, 38, 43),
-            rgb(232, 233, 237),
-            rgb(37, 94, 194),
-            rgb(234, 241, 255),
-        )
-    };
-    style.panel_fill = panel;
-    style.window_fill = panel;
-    style.extreme_bg_color = surface;
-    style.override_text_color = Some(text);
-    style.window_rounding = egui::Rounding::same(12.0);
-    style.window_stroke = Stroke::new(1.0_f32, line);
-    style.hyperlink_color = accent;
-    style.selection.bg_fill = selection;
-    style.selection.stroke = Stroke::new(1.0_f32, accent);
-    for widget in [
-        &mut style.widgets.inactive,
-        &mut style.widgets.hovered,
-        &mut style.widgets.active,
-    ] {
-        widget.rounding = egui::Rounding::same(8.0);
-    }
-    style.widgets.inactive.bg_fill = surface;
-    style.widgets.inactive.weak_bg_fill = surface;
-    style.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, line);
-    style.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-    style
-}
-
-struct Cols {
-    name: Rect,
-    files: Rect,
-    bar: Rect,
-    size: Rect,
-}
-
-fn cols(r: Rect) -> Cols {
-    let right = r.right() - 14.0;
-    let mk = |l: f32, rr: f32| Rect::from_min_max(pos2(l, r.top()), pos2(rr, r.bottom()));
-    let size = mk(right - 86.0, right);
-    let bar = mk(size.left() - 10.0 - 140.0, size.left() - 10.0);
-    let files = mk(bar.left() - 10.0 - 80.0, bar.left() - 10.0);
-    let name = mk(r.left(), (files.left() - 10.0).max(r.left() + 40.0));
-    Cols {
-        name,
-        files,
-        bar,
-        size,
-    }
-}
-
-fn arrow(p: &Painter, c: Pos2, open: bool, col: Color32) {
-    let s = 4.0;
-    let pts = if open {
-        vec![
-            pos2(c.x - s, c.y - s * 0.5),
-            pos2(c.x + s, c.y - s * 0.5),
-            pos2(c.x, c.y + s * 0.7),
-        ]
-    } else {
-        vec![
-            pos2(c.x - s * 0.5, c.y - s),
-            pos2(c.x - s * 0.5, c.y + s),
-            pos2(c.x + s * 0.7, c.y),
-        ]
-    };
-    p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
-}
-
-fn icon(p: &Painter, c: Pos2, is_dir: bool) {
-    if is_dir {
-        let col = Color32::from_rgb(230, 184, 72);
-        let r = Rect::from_center_size(c, vec2(14.0, 10.0));
-        p.rect_filled(r, 2.0, col);
-        p.rect_filled(
-            Rect::from_min_size(r.left_top() - vec2(0.0, 2.0), vec2(6.0, 3.0)),
-            1.0,
-            col,
-        );
-    } else {
-        let r = Rect::from_center_size(c, vec2(10.0, 13.0));
-        p.rect_filled(r, 1.5, Color32::from_gray(150));
-        p.rect_filled(r.shrink(2.0), 0.0, Color32::from_gray(205));
-    }
-}
-
-/// Цвет полоски: от зелёного (мало) к красному (много).
-fn heat(f: f32) -> Color32 {
-    let t = f.clamp(0.0, 1.0);
-    Color32::from_rgb(
-        (60.0 + 195.0 * t) as u8,
-        (175.0 - 100.0 * t) as u8,
-        (95.0 - 45.0 * t) as u8,
-    )
+fn drive_label(drive: &str) -> &str {
+    drive.trim_end_matches('\\')
 }

@@ -75,14 +75,7 @@ mod imp {
     const OWNER_VALUE: &str = "ThodTreeOwner";
 
     fn disabled_marker() -> io::Result<PathBuf> {
-        let data = std::env::var_os("THODHUB_DATA_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|p| PathBuf::from(p).join("ThodHUB/Data/thodtree"))
-            })
-            .ok_or_else(|| io::Error::other("каталог данных ThodTree недоступен"))?;
-        Ok(data.join("explorer-menu.disabled"))
+        Ok(crate::settings::data_dir()?.join("explorer-menu.disabled"))
     }
 
     fn register() -> io::Result<()> {
