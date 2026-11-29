@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "hubApi": 1,
+  "id": "thodtree",
+  "version": "1.0.0",
+  "platform": "win-x64",
+  "mode": "standalone",
+  "primaryLanguage": "Rust",
+  "launch": { "executable": "app/ThodTree.exe", "arguments": [] },
+  "permissions": [],
+  "integration": { "executable": "app/ThodTree.exe", "arguments": ["--register-integrations"] },
+  "cleanup": { "executable": "app/ThodTree.exe", "arguments": ["--uninstall"] }
+}
