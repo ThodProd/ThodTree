@@ -63,22 +63,16 @@ mod imp {
     use winreg::{enums::*, RegKey};
 
     // (ключ, аргумент): Directory — ПКМ по папке, Background — ПКМ по пустому месту в папке, Drive — по диску.
-    // Все программы хаба живут в одном подменю «ThodHUB», а не отдельными пунктами.
+    // Команды программ хаба стоят прямо в основном меню между разделителями.
     const KEYS: [(&str, &str); 3] = [
+        (r"Software\Classes\Directory\shell\ThodHUB.ThodTree", "%1"),
         (
-            r"Software\Classes\Directory\shell\ThodHUB\shell\ThodTree",
-            "%1",
-        ),
-        (
-            r"Software\Classes\Directory\Background\shell\ThodHUB\shell\ThodTree",
+            r"Software\Classes\Directory\Background\shell\ThodHUB.ThodTree",
             "%V",
         ),
-        (
-            r"Software\Classes\Drive\shell\ThodHUB\shell\ThodTree",
-            "%1",
-        ),
+        (r"Software\Classes\Drive\shell\ThodHUB.ThodTree", "%1"),
     ];
-    const GROUPS: [&str; 3] = [
+    const OLD_GROUPS: [&str; 3] = [
         r"Software\Classes\Directory\shell\ThodHUB",
         r"Software\Classes\Directory\Background\shell\ThodHUB",
         r"Software\Classes\Drive\shell\ThodHUB",
@@ -88,30 +82,9 @@ mod imp {
         r"Software\Classes\Directory\Background\shell\ThodTree",
         r"Software\Classes\Drive\shell\ThodTree",
     ];
-    const GROUP: &str = "ThodHUB";
     const GROUP_MARKER: &str = "ThodHubGroup";
     const OWNER: &str = "ThodProd.ThodTree";
     const OWNER_VALUE: &str = "ThodTreeOwner";
-
-    fn ensure_group(hkcu: &RegKey, base: &str) -> io::Result<()> {
-        if let Ok(key) = hkcu.open_subkey(base) {
-            if key.open_subkey("command").is_ok() {
-                return Err(io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!("Раздел меню занят: {base}"),
-                ));
-            }
-            let ours = key.get_value::<u32, _>(GROUP_MARKER).is_ok_and(|value| value == 1);
-            if ours {
-                return Ok(());
-            }
-        }
-        let (key, _) = hkcu.create_subkey(base)?;
-        key.set_value(GROUP_MARKER, &1_u32)?;
-        key.set_value("MUIVerb", &GROUP)?;
-        key.set_value("SubCommands", &"")?;
-        Ok(())
-    }
 
     fn disabled_marker() -> io::Result<PathBuf> {
         Ok(crate::settings::data_dir()?.join("explorer-menu.disabled"))
@@ -134,12 +107,10 @@ mod imp {
                 Err(e) => return Err(e),
             }
         }
-        for group in GROUPS {
-            ensure_group(&hkcu, group)?;
-        }
         for (base, arg) in KEYS {
             let (k, _) = hkcu.create_subkey(base)?;
             k.set_value(OWNER_VALUE, &OWNER)?;
+            k.set_value(GROUP_MARKER, &1_u32)?;
             k.set_value("", &MENU_TEXT)?;
             k.set_value("Icon", &format!("\"{exe}\",0"))?;
             k.set_value("MultiSelectModel", &"Single")?;
@@ -170,6 +141,19 @@ mod imp {
                 Err(e) => return Err(e),
             }
         }
+        for group in OLD_GROUPS {
+            let child = format!(r"{group}\shell\ThodTree");
+            match hkcu.open_subkey(&child) {
+                Ok(key) if owned(&key) => {
+                    drop(key);
+                    absent_ok(hkcu.delete_subkey_all(&child))?;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            remove_empty_group(hkcu, group)?;
+        }
         Ok(())
     }
 
@@ -187,9 +171,6 @@ mod imp {
             }
         }
         remove_legacy(&hkcu)?;
-        for group in GROUPS {
-            remove_empty_group(&hkcu, group)?;
-        }
         Ok(())
     }
 
