@@ -1,4 +1,4 @@
-use super::{Action, App, Msg, PendingDelete, Row, Scanning};
+use super::{fmt_num, sorting::Sort, Action, App, Msg, Row, Scanning, PATH_EDIT, SEARCH_EDIT};
 use crate::{
     scan::{Counts, Node},
     settings, shell, worker,
@@ -42,7 +42,9 @@ impl App {
             expanded: HashSet::new(),
             rows: Vec::new(),
             dirty: false,
-            selected: None,
+            selection: Default::default(),
+            sort: Sort::default(),
+            documents: Default::default(),
             search: String::new(),
             search_seen: String::new(),
             search_changed: Instant::now(),
@@ -67,10 +69,6 @@ impl App {
     }
 
     // ───── сканирование ─────
-
-    pub(super) fn busy(&self) -> bool {
-        self.scanning.is_some() || self.deleting || self.pending_delete.is_some()
-    }
 
     pub(super) fn start_scan(&mut self, target: PathBuf, is_root: bool) {
         if self.busy() || target.as_os_str().is_empty() {
@@ -107,7 +105,7 @@ impl App {
         if scan.is_root {
             if self.root_path != scan.target {
                 self.expanded.clear();
-                self.selected = None;
+                self.selection = Default::default();
             }
             self.path_input = scan.target.display().to_string();
             self.expanded.insert(scan.target.clone());
@@ -123,60 +121,28 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn run_delete(&mut self, pd: PendingDelete, ctx: &Context) {
-        self.deleting = true;
-        let root = self.root_path.clone();
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let res = shell::validate_deletion(&root, &pd.path, pd.is_dir)
-                .map_err(|e| e.to_string())
-                .and_then(|()| {
-                    if pd.permanent {
-                        if pd.is_dir {
-                            std::fs::remove_dir_all(&pd.path)
-                        } else {
-                            std::fs::remove_file(&pd.path)
-                        }
-                        .map_err(|e| e.to_string())
-                    } else {
-                        trash::delete(&pd.path).map_err(|e| e.to_string())
-                    }
-                });
-            let _ = tx.send(Msg::Deleted { path: pd.path, res });
-            ctx.request_repaint();
-        });
-    }
-
-    fn handle_msg(&mut self, m: Msg) {
-        match m {
-            Msg::Deleted { path, res } => {
-                self.deleting = false;
-                match res {
-                    Ok(()) => {
-                        let comps = comps_of(&self.root_path, &path);
-                        let freed = self.root.as_mut().and_then(|r| r.remove(&comps));
-                        if self
-                            .selected
-                            .as_ref()
-                            .map_or(false, |s| s.starts_with(&path))
-                        {
-                            self.selected = None;
-                        }
-                        self.expanded.retain(|e| !e.starts_with(&path));
-                        self.status = format!(
-                            "Удалено: {}{}",
-                            path.display(),
-                            freed
-                                .map(|f| format!(" · {}", fmt_size(f.0)))
-                                .unwrap_or_default()
-                        );
-                        self.dirty = true;
-                    }
-                    Err(e) => self.status = format!("Ошибка удаления: {e}"),
-                }
+    fn handle_msg(&mut self, message: Msg) {
+        let Msg::Deleted(report) = message;
+        self.deleting = false;
+        for path in &report.removed {
+            let components = comps_of(&self.root_path, path);
+            if let Some(root) = &mut self.root {
+                root.remove(&components);
             }
         }
+        let removed: HashSet<_> = report.removed.iter().map(PathBuf::as_path).collect();
+        self.expanded
+            .retain(|path| !path.ancestors().any(|parent| removed.contains(parent)));
+        self.dirty |= !removed.is_empty();
+        self.status = if let Some(error) = report.first_error {
+            format!(
+                "Ошибка удаления · удалено {} · не удалось удалить {} · {error}",
+                fmt_num(removed.len()),
+                fmt_num(report.failed)
+            )
+        } else {
+            format!("Удалено элементов {}", fmt_num(removed.len()))
+        };
     }
 
     // ───── плоский список ─────
@@ -193,6 +159,7 @@ impl App {
                 root.size,
                 &self.expanded,
                 self.preferences.only_dirs,
+                self.sort,
                 &mut self.rows,
             );
         } else {
@@ -203,24 +170,11 @@ impl App {
                 root.size,
                 &q,
                 self.preferences.only_dirs,
+                self.sort,
                 &mut self.rows,
             );
         }
-    }
-
-    fn ask_delete(&mut self, path: PathBuf, permanent: bool) {
-        if self.busy() || path == self.root_path {
-            return;
-        }
-        if let Some(r) = self.rows.iter().find(|r| r.path == path) {
-            self.pending_delete = Some(PendingDelete {
-                path,
-                is_dir: r.is_dir,
-                size: r.size,
-                files: r.files,
-                permanent,
-            });
-        }
+        self.selection.keep_visible(&self.rows);
     }
 
     pub(super) fn apply(&mut self, a: Action, ctx: &Context) {
@@ -229,11 +183,18 @@ impl App {
                 if !self.expanded.remove(&p) {
                     self.expanded.insert(p.clone());
                 }
-                self.selected = Some(p);
                 self.dirty = true;
             }
-            Action::Select(p) => self.selected = Some(p),
-            Action::Delete(p, permanent) => self.ask_delete(p, permanent),
+            Action::Select(index, modifiers) => self.selection.click(&self.rows, index, modifiers),
+            Action::Delete(path) => {
+                if !self.selection.contains(&path) {
+                    if let Some(index) = self.rows.iter().position(|row| row.path == path) {
+                        self.selection
+                            .click(&self.rows, index, egui::Modifiers::NONE);
+                    }
+                }
+                self.ask_delete(false);
+            }
             Action::OpenLoc(p) => shell::open_location(&p),
             Action::Open(p) => shell::open_item(&p),
             Action::Rescan(p) => {
@@ -261,17 +222,22 @@ impl App {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
             self.focus_search = true;
         }
-        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Delete)) {
-            let shift = ctx.input(|i| i.modifiers.shift);
-            if let Some(sel) = self.selected.clone() {
-                self.ask_delete(sel, shift);
-            }
+        let editing = ctx.memory(|memory| {
+            memory.focused().is_some_and(|id| {
+                id == egui::Id::new(PATH_EDIT) || id == egui::Id::new(SEARCH_EDIT)
+            })
+        });
+        if !editing && ctx.input(|i| i.key_pressed(Key::Delete)) {
+            self.ask_delete(ctx.input(|i| i.modifiers.shift));
         }
     }
 }
 
 impl App {
     pub(super) fn update_state(&mut self, ctx: &Context) {
+        if self.deleting && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.poll_scan();
         while let Ok(m) = self.rx.try_recv() {
             self.handle_msg(m);
@@ -332,6 +298,7 @@ fn flatten(
     parent: u64,
     exp: &HashSet<PathBuf>,
     only_dirs: bool,
+    sort: Sort,
     out: &mut Vec<Row>,
 ) {
     let open = n.is_dir && exp.contains(&path);
@@ -348,7 +315,7 @@ fn flatten(
         hit: false,
     });
     if open {
-        for c in &n.children {
+        for c in sort.children(n) {
             if only_dirs && !c.is_dir {
                 continue;
             }
@@ -359,6 +326,7 @@ fn flatten(
                 n.size,
                 exp,
                 only_dirs,
+                sort,
                 out,
             );
         }
@@ -372,6 +340,7 @@ fn flatten_search(
     parent: u64,
     q: &str,
     only_dirs: bool,
+    sort: Sort,
     out: &mut Vec<Row>,
 ) -> bool {
     let idx = out.len();
@@ -391,14 +360,23 @@ fn flatten_search(
     });
     let mut any = false;
     if n.is_dir {
-        for c in &n.children {
+        for c in sort.children(n) {
             if only_dirs && !c.is_dir {
                 continue;
             }
             if out.len() > MAX_SEARCH_ROWS {
                 break;
             }
-            if flatten_search(c, path.join(&c.name), depth + 1, n.size, q, only_dirs, out) {
+            if flatten_search(
+                c,
+                path.join(&c.name),
+                depth + 1,
+                n.size,
+                q,
+                only_dirs,
+                sort,
+                out,
+            ) {
                 any = true;
             }
         }
@@ -433,30 +411,3 @@ fn comps_of(root: &Path, p: &Path) -> Vec<OsString> {
 }
 
 // ───────────────────────── рисование и форматирование ─────────────────────────
-
-pub(super) fn fmt_size(b: u64) -> String {
-    const U: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
-    let mut v = b as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < 4 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{b} Б")
-    } else {
-        format!("{v:.1} {}", U[i])
-    }
-}
-
-pub(super) fn fmt_num(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('\u{202F}');
-        }
-        out.push(ch);
-    }
-    out
-}

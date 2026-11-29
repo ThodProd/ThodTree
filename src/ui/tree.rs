@@ -1,4 +1,5 @@
 use super::icons::{draw, Icon};
+use super::sorting::Column;
 use super::Action;
 use super::App;
 use super::{fmt_num, fmt_size};
@@ -10,7 +11,7 @@ const ROW_H: f32 = 34.0;
 
 impl App {
     pub(super) fn table(&mut self, ui: &mut Ui, ctx: &Context) {
-        let selected = self.selected.clone();
+        self.documents.refresh(ctx);
         let busy = self.busy();
         let searching = !self.search.trim().is_empty();
         let mut act: Option<Action> = None;
@@ -21,37 +22,73 @@ impl App {
         ui.painter()
             .rect_filled(hr, 8.0, ui.visuals().extreme_bg_color);
         let c = cols(hr);
-        let wc = ui.visuals().weak_text_color();
-        let f = FontId::proportional(12.0);
-        let cy = hr.center().y;
-        ui.painter().text(
-            pos2(hr.left() + 12.0, cy),
-            Align2::LEFT_CENTER,
-            "Имя",
-            f.clone(),
-            wc,
-        );
-        ui.painter().text(
-            pos2(c.files.right(), cy),
-            Align2::RIGHT_CENTER,
-            "Файлов",
-            f.clone(),
-            wc,
-        );
-        ui.painter().text(
-            pos2(c.bar.left(), cy),
-            Align2::LEFT_CENTER,
-            "Доля в папке",
-            f.clone(),
-            wc,
-        );
-        ui.painter().text(
-            pos2(c.size.right(), cy),
-            Align2::RIGHT_CENTER,
-            "Размер",
-            f,
-            wc,
-        );
+        for (column, rect) in [
+            (Column::Name, c.name),
+            (Column::Size, c.size),
+            (Column::Files, c.files),
+            (Column::Share, c.bar),
+        ] {
+            let active = self.sort.column == column;
+            let response = ui.interact(rect, ui.make_persistent_id(column.label()), Sense::click());
+            let direction = if self.sort.ascending {
+                "по возрастанию"
+            } else {
+                "по убыванию"
+            };
+            let accessible = if active {
+                format!("{} · {direction}", column.label())
+            } else {
+                format!("Сортировать по столбцу «{}»", column.label())
+            };
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &accessible)
+            });
+            if response.hovered() || response.has_focus() {
+                ui.painter()
+                    .rect_filled(rect, 6.0, ui.visuals().selection.bg_fill);
+            }
+            if response.has_focus() {
+                ui.painter()
+                    .rect_stroke(rect.shrink(1.0), 6.0, ui.visuals().selection.stroke);
+            }
+            let color = if active {
+                ui.visuals().hyperlink_color
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            let y = rect.center().y;
+            let align_left = matches!(column, Column::Name | Column::Share);
+            let (x, alignment) = if align_left {
+                (
+                    rect.left() + if column == Column::Name { 12.0 } else { 0.0 },
+                    Align2::LEFT_CENTER,
+                )
+            } else {
+                (
+                    rect.right() - if active { 13.0 } else { 0.0 },
+                    Align2::RIGHT_CENTER,
+                )
+            };
+            let label = ui.painter().text(
+                pos2(x, y),
+                alignment,
+                column.label(),
+                FontId::proportional(12.0),
+                color,
+            );
+            if active {
+                draw(
+                    ui.painter(),
+                    Icon::Sort(self.sort.ascending),
+                    pos2(label.right() + 8.0, y),
+                    color,
+                );
+            }
+            if response.on_hover_text(accessible).clicked() {
+                self.sort.choose(column);
+                self.dirty = true;
+            }
+        }
         ui.add_space(4.0);
 
         let rows = &self.rows;
@@ -63,7 +100,7 @@ impl App {
                     let row = &rows[i];
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-                    let is_sel = selected.as_ref() == Some(&row.path);
+                    let is_sel = self.selection.contains(&row.path);
                     let p = ui.painter();
                     if is_sel {
                         p.rect_filled(
@@ -108,7 +145,20 @@ impl App {
                     } else {
                         (Icon::File, ui.visuals().weak_text_color())
                     };
-                    draw(p, icon, pos2(x + 23.0, cy), color);
+                    let icon_center = pos2(x + 23.0, cy);
+                    if let Some(texture) = (!row.is_dir)
+                        .then(|| self.documents.get(&row.path, ctx))
+                        .flatten()
+                    {
+                        p.image(
+                            texture.id(),
+                            Rect::from_center_size(icon_center, vec2(16.0, 16.0)),
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        draw(p, icon, icon_center, color);
+                    }
                     let name_clip = Rect::from_min_max(
                         pos2(x + 38.0, rect.top()),
                         pos2(c.name.right(), rect.bottom()),
@@ -168,13 +218,23 @@ impl App {
                         let on_arrow = resp
                             .interact_pointer_pos()
                             .map_or(false, |pp| pp.x < x + 16.0);
-                        act = Some(if row.expandable && !searching && on_arrow {
-                            Action::Toggle(row.path.clone())
-                        } else {
-                            Action::Select(row.path.clone())
-                        });
+                        let modifiers = ui.input(|input| input.modifiers);
+                        act = Some(
+                            if row.expandable
+                                && !searching
+                                && on_arrow
+                                && !modifiers.ctrl
+                                && !modifiers.shift
+                            {
+                                Action::Toggle(row.path.clone())
+                            } else {
+                                Action::Select(i, modifiers)
+                            },
+                        );
+                        resp.request_focus();
                     }
-                    if (resp.double_clicked()
+                    if ((resp.double_clicked()
+                        && ui.input(|input| !input.modifiers.ctrl && !input.modifiers.shift))
                         || (resp.has_focus()
                             && ui.input(|i| i.key_pressed(Key::ArrowRight))
                             && !row.open)
@@ -186,8 +246,8 @@ impl App {
                     {
                         act = Some(Action::Toggle(row.path.clone()));
                     }
-                    if resp.secondary_clicked() {
-                        act = Some(Action::Select(row.path.clone()));
+                    if resp.secondary_clicked() && !is_sel {
+                        act = Some(Action::Select(i, egui::Modifiers::NONE));
                     }
                     resp.context_menu(|ui| {
                         let is_root = &row.path == root_path;
@@ -233,8 +293,13 @@ impl App {
                         }
                         if !is_root {
                             ui.separator();
-                            if ui.add_enabled(!busy, Button::new("Удалить…")).clicked() {
-                                act = Some(Action::Delete(row.path.clone(), false));
+                            let label = if is_sel && self.selection.len() > 1 {
+                                format!("Удалить выбранные ({})…", fmt_num(self.selection.len()))
+                            } else {
+                                "Удалить…".into()
+                            };
+                            if ui.add_enabled(!busy, Button::new(label)).clicked() {
+                                act = Some(Action::Delete(row.path.clone()));
                                 ui.close_menu();
                             }
                         }

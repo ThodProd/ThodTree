@@ -1,44 +1,37 @@
 mod icons;
 mod preferences;
+mod removal;
+mod selection;
+mod sorting;
 mod state;
 mod theme;
 mod tree;
 
 use crate::{scan::Node, settings, shell, worker};
 use eframe::egui::{
-    self, vec2, Align, Align2, Button, Color32, Context, Key, Layout, RichText, Sense, TextEdit, Ui,
+    self, vec2, Align, Button, Color32, Context, Key, Layout, RichText, Sense, TextEdit, Ui,
 };
 use icons::{button, draw, Icon};
-use state::{fmt_num, fmt_size};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Instant;
 use theme::weight;
 
+const PATH_EDIT: &str = "tree-path";
+const SEARCH_EDIT: &str = "tree-search";
 const RED: Color32 = Color32::from_rgb(193, 67, 78);
 
 // ───────────────────────── сообщения из фоновых потоков ─────────────────────────
 
 enum Msg {
-    Deleted {
-        path: PathBuf,
-        res: Result<(), String>,
-    },
+    Deleted(removal::DeletionReport),
 }
 
 struct Scanning {
     job: worker::Job,
     target: PathBuf,
     is_root: bool,
-}
-
-struct PendingDelete {
-    path: PathBuf,
-    is_dir: bool,
-    size: u64,
-    files: u64,
-    permanent: bool,
 }
 
 // ───────────────────────── плоская строка таблицы ─────────────────────────
@@ -58,8 +51,8 @@ struct Row {
 
 enum Action {
     Toggle(PathBuf),
-    Select(PathBuf),
-    Delete(PathBuf, bool),
+    Select(usize, egui::Modifiers),
+    Delete(PathBuf),
     OpenLoc(PathBuf),
     Open(PathBuf),
     Rescan(PathBuf),
@@ -75,7 +68,9 @@ pub(super) struct App {
     expanded: HashSet<PathBuf>,
     rows: Vec<Row>,
     dirty: bool,
-    selected: Option<PathBuf>,
+    selection: selection::Selection,
+    sort: sorting::Sort,
+    documents: crate::document_icons::DocumentIcons,
 
     search: String,
     search_seen: String,
@@ -90,7 +85,7 @@ pub(super) struct App {
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
 
-    pending_delete: Option<PendingDelete>,
+    pending_delete: Option<removal::PendingDelete>,
     deleting: bool,
     status: String,
     registered: bool,
@@ -108,6 +103,10 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn busy(&self) -> bool {
+        self.scanning.is_some() || self.deleting || self.pending_delete.is_some()
+    }
+
     fn top_panel(&mut self, ctx: &Context) {
         egui::TopBottomPanel::top("toolbar")
             .frame(
@@ -151,6 +150,7 @@ impl App {
             let edit = ui.add_enabled(
                 !busy,
                 TextEdit::singleline(&mut self.path_input)
+                    .id(egui::Id::new(PATH_EDIT))
                     .margin(egui::Margin::symmetric(10.0, 8.0))
                     .desired_width((path_width - 20.0).max(100.0))
                     .min_size(vec2(0.0, 36.0))
@@ -239,6 +239,13 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_min_height(20.0);
+                    if self.selection.len() > 1 {
+                        ui.label(format!(
+                            "Выбрано элементов {}",
+                            fmt_num(self.selection.len())
+                        ));
+                        ui.separator();
+                    }
                     if let Some(scan) = &self.scanning {
                         let (counts, elapsed) = scan.job.progress();
                         ui.spinner();
@@ -262,7 +269,7 @@ impl App {
                             egui::Label::new(RichText::new(&self.status).color(color)).truncate(),
                         )
                         .on_hover_text(&self.status);
-                    } else if let Some(selected) = &self.selected {
+                    } else if let Some(selected) = self.selection.single() {
                         let path = selected.display().to_string();
                         ui.add(egui::Label::new(RichText::new(&path).weak().size(12.0)).truncate())
                             .on_hover_text(path);
@@ -356,6 +363,7 @@ impl App {
                             let has_query = !self.search.is_empty();
                             let edit = ui.add(
                                 TextEdit::singleline(&mut self.search)
+                                    .id(egui::Id::new(SEARCH_EDIT))
                                     .frame(false)
                                     .desired_width(
                                         (search_width - 48.0 - if has_query { 24.0 } else { 0.0 })
@@ -423,69 +431,35 @@ impl App {
             }
         });
     }
-
-    fn delete_dialog(&mut self, ctx: &Context) {
-        let (mut confirm, mut cancel) = (false, false);
-        let mut open = true;
-        if let Some(pd) = &mut self.pending_delete {
-            egui::Window::new("Удаление")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(520.0);
-                    ui.label(if pd.is_dir {
-                        "Удалить папку со всем содержимым?"
-                    } else {
-                        "Удалить файл?"
-                    });
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(pd.path.display().to_string()).monospace());
-                    ui.add_space(4.0);
-                    ui.label(if pd.is_dir {
-                        format!(
-                            "Размер: {} · файлов: {}",
-                            fmt_size(pd.size),
-                            fmt_num(pd.files)
-                        )
-                    } else {
-                        format!("Размер: {}", fmt_size(pd.size))
-                    });
-                    ui.checkbox(&mut pd.permanent, "Удалить навсегда (минуя корзину)");
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Отмена").clicked() {
-                            cancel = true;
-                        }
-                        let label = if pd.permanent {
-                            "Удалить навсегда"
-                        } else {
-                            "В корзину"
-                        };
-                        let button = Button::new(RichText::new(label).color(Color32::WHITE))
-                            .fill(Color32::from_rgb(185, 47, 58));
-                        if ui.add(button).clicked()
-                            && !ui.input(|input| input.key_pressed(Key::Enter))
-                        {
-                            confirm = true;
-                        }
-                    });
-                });
-        }
-        if self.pending_delete.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            cancel = true;
-        }
-        if confirm {
-            if let Some(pd) = self.pending_delete.take() {
-                self.run_delete(pd, ctx);
-            }
-        } else if cancel || !open {
-            self.pending_delete = None;
-        }
-    }
 }
 
 fn drive_label(drive: &str) -> &str {
     drive.trim_end_matches('\\')
+}
+
+fn fmt_size(b: u64) -> String {
+    const U: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < 4 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{b} Б")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
+}
+
+fn fmt_num(n: impl std::fmt::Display) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{202F}');
+        }
+        out.push(ch);
+    }
+    out
 }

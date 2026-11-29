@@ -15,6 +15,7 @@ pub(super) enum Icon {
     Settings,
     Back,
     Expand(bool),
+    Sort(bool),
 }
 
 pub(super) fn button(
@@ -83,14 +84,15 @@ pub(super) fn draw(p: &Painter, icon: Icon, center: Pos2, color: Color32) {
             line(&[(2. * sign, -5.), (7. * sign, 0.), (2. * sign, 5.)]);
         }
         Icon::Refresh => {
-            let points: Vec<_> = (0..=24)
+            let mut points: Vec<_> = (0..=24)
                 .map(|i| {
-                    let angle = (-38.0_f32 + i as f32 * 12.5).to_radians();
+                    let angle = (20.0_f32 + i as f32 * 12.5).to_radians();
                     (7. * angle.cos(), 7. * angle.sin())
                 })
                 .collect();
+            points.push((8., -2.));
             line(&points);
-            line(&[(7., -7.), (7., -2.), (2., -2.)]);
+            line(&[(8., -7.), (8., -2.), (3., -2.)]);
         }
         Icon::Stop => {
             p.rect_stroke(rect(-5.5, -5.5, 11., 11.), 2.0, stroke);
@@ -117,5 +119,13 @@ pub(super) fn draw(p: &Painter, icon: Icon, center: Pos2, color: Color32) {
         }
         Icon::Expand(true) => line(&[(-4., -2.), (0., 2.), (4., -2.)]),
         Icon::Expand(false) => line(&[(-2., -4.), (2., 0.), (-2., 4.)]),
+        Icon::Sort(ascending) => {
+            let direction = if ascending { 1. } else { -1. };
+            line(&[
+                (-3., 1.5 * direction),
+                (0., -1.5 * direction),
+                (3., 1.5 * direction),
+            ]);
+        }
     }
 }

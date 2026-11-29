@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "thodtree"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bincode",
  "eframe",
@@ -3221,6 +3221,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "trash",
+ "windows-sys 0.59.0",
  "winreg 0.52.0",
 ]
 
